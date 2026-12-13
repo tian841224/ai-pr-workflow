@@ -1,0 +1,35 @@
+name: AI PR
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, closed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+jobs:
+  ai:
+    uses: tian841224/ai-pr-workflow/.github/workflows/pr.yml@v1
+    with:
+      # 預設審查所有目標分支。修正、開單與合併限指定作者和分支。
+      automation_branch: ${{ vars.AI_PR_BRANCH || github.event.repository.default_branch }}
+      automation_author: ${{ vars.AI_PR_AUTHOR || github.repository_owner }}
+      rules_file: ${{ vars.AI_PR_RULES_FILE }}
+      exclude: ${{ vars.AI_PR_EXCLUDE }}
+      model: ${{ vars.AI_PR_MODEL }}
+      autofix: ${{ vars.AI_PR_AUTOFIX == 'true' }}
+      write_dirs: ${{ vars.AI_PR_WRITE_DIRS }}
+      # 可另用 AI_PR_WRITE_FILES 指定單檔、AI_PR_PROTECTED_PATHS 排除路徑。
+      verify: ${{ vars.AI_PR_VERIFY }}
+      track_issues: ${{ vars.AI_PR_TRACK_ISSUES == 'true' }}
+      auto_merge: ${{ vars.AI_PR_AUTO_MERGE == 'true' }}
+      # 啟用刪除前，先列出所有要保留的長期分支。
+      delete_branch: ${{ vars.AI_PR_DELETE_BRANCH == 'true' }}
+      protected_branches: ${{ vars.AI_PR_PROTECTED_BRANCHES || 'main,master,develop,demo' }}
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      AUTOFIX_APP_ID: ${{ secrets.AUTOFIX_APP_ID }}
+      AUTOFIX_APP_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}

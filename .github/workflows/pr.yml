@@ -17,6 +17,12 @@ on:
       write_dirs:
         type: string
         description: 允許修正的相對目錄，以逗號分隔
+      write_files:
+        type: string
+        description: 允許修正的個別相對檔名，以逗號分隔
+      protected_paths:
+        type: string
+        description: 禁止修正的檔案或目錄，優先於允許清單，以逗號分隔
       verify:
         type: string
         description: 在隔離工作中驗證修正的 Bash 指令
@@ -223,11 +229,6 @@ jobs:
           token: ${{ secrets.WORKFLOW_READ_TOKEN || github.token }}
           path: tools
           persist-credentials: false
-      - &go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: tools/go.mod
-          cache: false
       - &project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -258,19 +259,23 @@ jobs:
         shell: bash
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
-            jq -rs '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .body // ""' > "$RUNNER_TEMP/previous.md"
+            jq -cs '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v="))) | .body]' > "$RUNNER_TEMP/history.json"
       - name: Claude 審查
-        working-directory: tools
+        uses: ./tools/actions/claude
+        with:
+          mode: review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          REVIEW_COMMIT: ${{ github.event.pull_request.head.sha }}
-        run: go run ./scripts/claudereview "$RUNNER_TEMP/pr.diff" "$RUNNER_TEMP/rules" "$RUNNER_TEMP/previous.md" > "$RUNNER_TEMP/review.md"
+      - id: parse
+        uses: ./tools/actions/report
+        with:
+          purpose: review
       - id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          report=$(jq -Rs '{body:.}' "$RUNNER_TEMP/review.md" |
+          report=$(jq -Rs '{body:.}' "$RUNNER_TEMP/report.md" |
             gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --input - --jq .id)
           [[ "$report" =~ ^[0-9]+$ ]] || exit 1
           echo "report=$report" >> "$GITHUB_OUTPUT"
@@ -280,23 +285,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT: ${{ steps.publish.outputs.report }}
+          VERDICT: ${{ steps.parse.outputs.verdict }}
+          REPEAT: ${{ steps.parse.outputs.repeat }}
         shell: bash
         run: |
-          if ! grep -q '^<!-- claude-pr-review v=' "$RUNNER_TEMP/review.md"; then
+          if [[ "$VERDICT" == unknown ]]; then
+            echo 'verdict=unknown' >> "$GITHUB_OUTPUT"
             echo "本次未產生完整報告，暫停自動化" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          [[ "$VERDICT" == pass || "$VERDICT" == needs_changes ]]
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" > "$RUNNER_TEMP/comments.json"
           jq -es --argjson id "$REPORT" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .id == $id' "$RUNNER_TEMP/comments.json" > /dev/null
           current=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,state,labels --jq 'select(.state == "OPEN" and all(.labels[]; .name != "needs-human")) | .headRefOid')
           [[ "$current" == "$HEAD_SHA" ]] || exit 0
           snapshot=$(jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' "$RUNNER_TEMP/comments.json" | sha256sum | cut -d ' ' -f1)
-          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
-          go run ./scripts/reviewverdict "$RUNNER_TEMP/comments.json" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
-      - if: steps.verdict.outputs.verdict == 'unknown'
-        env:
-          REASON: ${{ steps.verdict.outputs.reason }}
-        run: echo "報告無法判讀（$REASON），已暫停。請重新審查最新提交。" >> "$GITHUB_STEP_SUMMARY"
+          expected=$(jq -Rsc --argjson id "$REPORT" '[$id, .]' "$RUNNER_TEMP/report.md" | sha256sum | cut -d ' ' -f1)
+          [[ "$snapshot" == "$expected" ]] || { echo "已發布的報告與本次審查不同"; exit 1; }
+          printf 'snapshot=%s\nverdict=%s\nrepeat=%s\n' "$snapshot" "$VERDICT" "$REPEAT" >> "$GITHUB_OUTPUT"
 
   issues:
     needs: review
@@ -313,13 +319,35 @@ jobs:
       issues: write
     steps:
       - *tools
-      - *go
-      - id: track
-        name: 等待必要檢查，逐項建立 Issue
-        working-directory: tools
+      - id: required
+        name: 等待必要檢查通過
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh pr checks "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --required --watch --fail-fast --interval 15
+      - &guard
+        id: guard
+        name: 核對最新審查報告
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.review.outputs.snapshot }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+            jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' > "$RUNNER_TEMP/latest.json"
+          latest=$(sha256sum "$RUNNER_TEMP/latest.json" | cut -d ' ' -f1)
+          [[ "$latest" == "$SNAPSHOT" ]] || { echo "審查報告已變更，停止處理"; exit 1; }
+          jq -er '.[1]' "$RUNNER_TEMP/latest.json" > "$RUNNER_TEMP/report.md"
+          grep -Eq "^<!-- claude-pr-review v=[0-9]+ commit=$HEAD_SHA -->$" "$RUNNER_TEMP/report.md"
+      - uses: ./tools/actions/report
+        with:
+          purpose: issues
+        env:
           REPORT: ${{ needs.review.outputs.report }}
+      - id: track
+        name: 逐項建立尚未追蹤的 Issue
+        env:
+          GH_TOKEN: ${{ github.token }}
           SNAPSHOT: ${{ needs.review.outputs.snapshot }}
         shell: bash
         run: |
@@ -329,19 +357,19 @@ jobs:
               jq -er --arg base "$BASE" 'select(.state == "OPEN" and .baseRefName == $base and (.isDraft | not) and all(.labels[]; .name != "needs-human")) | .headRefOid')
             [[ "$current" == "$HEAD_SHA" ]] || { echo "PR 狀態已改變"; exit 1; }
           }
-          gh pr checks "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --required --watch --fail-fast --interval 15
           check_pr
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" > "$RUNNER_TEMP/comments.json"
-          jq -es --argjson id "$REPORT" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .id == $id' "$RUNNER_TEMP/comments.json" > /dev/null
-          approved=$(jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' "$RUNNER_TEMP/comments.json" | sha256sum | cut -d ' ' -f1)
-          [[ "$approved" == "$SNAPSHOT" ]] || { echo "報告已變更，停止開單"; exit 1; }
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues?creator=github-actions%5Bbot%5D&state=all&per_page=100" |
-            go run ./scripts/reviewverdict -issues "$RUNNER_TEMP/comments.json" "$HEAD_SHA" "$PR_NUMBER" > "$RUNNER_TEMP/requests.jsonl"
+            jq -cs 'if length == 0 or any(.[]; type != "array") then error("無法讀取 Issue 清單") else
+              [.[][] | select(.user.login == "github-actions[bot]" and (.pull_request | not)) |
+                (.body // "" | split("\n")[0] // "" | rtrimstr("\r"))] end' > "$RUNNER_TEMP/issued.json"
+          jq -c --slurpfile issued "$RUNNER_TEMP/issued.json" '
+            (.body | split("\n")[0]) as $key | select($issued[0] | index($key) == null)
+          ' "$RUNNER_TEMP/requests.jsonl" > "$RUNNER_TEMP/pending.jsonl"
           while IFS= read -r request; do
             check_pr
             gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - --jq .html_url <<< "$request"
-          done < "$RUNNER_TEMP/requests.jsonl"
-          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+          done < "$RUNNER_TEMP/pending.jsonl"
+          echo "approved=$SNAPSHOT" >> "$GITHUB_OUTPUT"
 
   merge:
     needs: issues
@@ -384,32 +412,25 @@ jobs:
       digest: ${{ steps.patch.outputs.digest }}
     steps:
       - *tools
-      - *go
       - *project
-      - &guard
-        id: guard
-        name: 核對最新審查報告
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SNAPSHOT: ${{ needs.review.outputs.snapshot }}
-        shell: bash
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
-            jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' > "$RUNNER_TEMP/latest.json"
-          latest=$(sha256sum "$RUNNER_TEMP/latest.json" | cut -d ' ' -f1)
-          [[ "$latest" == "$SNAPSHOT" ]] || { echo "審查報告已變更，停止處理"; exit 1; }
-          jq -er '.[1]' "$RUNNER_TEMP/latest.json" > "$RUNNER_TEMP/report.md"
-          grep -Eq "^<!-- claude-pr-review v=[0-9]+ commit=$HEAD_SHA -->$" "$RUNNER_TEMP/report.md"
+      - *guard
+      - uses: ./tools/actions/report
+        with:
+          purpose: fix
       - name: 確認修正後的驗證指令
         env:
           VERIFY: ${{ inputs.verify }}
         run: '[[ -n "${VERIFY//[[:space:]]/}" ]] || { echo "缺少 verify"; exit 1; }'
       - name: Claude 修正
-        working-directory: tools
+        uses: ./tools/actions/claude
+        with:
+          mode: fix
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          AI_WRITE_DIRS: ${{ inputs.write_dirs }}
-        run: go run ./scripts/claudefix "$GITHUB_WORKSPACE/pr" "$RUNNER_TEMP/report.md" "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/commit-message.txt"
+          RULES_FILE: ${{ inputs.rules_file }}
+          WRITE_DIRS: ${{ inputs.write_dirs }}
+          WRITE_FILES: ${{ inputs.write_files || vars.AI_PR_WRITE_FILES }}
+          PROTECTED_PATHS: ${{ inputs.protected_paths || vars.AI_PR_PROTECTED_PATHS }}
       - id: patch
         working-directory: pr
         shell: bash

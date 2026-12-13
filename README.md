@@ -1,6 +1,14 @@
 # AI PR Workflow
 
-讓 GitHub.com 專案共用 Claude PR 審查、自動修正、Issue 追蹤、自動合併和分支清理。呼叫端只需一份 YAML。工具在 runner 執行，專案本身可以使用任何語言。
+讓 GitHub.com 專案共用 Claude PR 審查、自動修正、Issue 追蹤、自動合併和分支清理。各專案只要複製一份 YAML，提示詞與工具會由工作流程自動取得。
+
+## 快速開始
+
+1. 複製 [examples/ai-pr.yml](examples/ai-pr.yml) 到使用端的 `.github/workflows/ai-pr.yml`。使用端只需這個檔案。範本引用 `tian841224/ai-pr-workflow/.github/workflows/pr.yml@v1`，也可以鎖定已發布的完整提交 SHA。
+2. 在使用端的 **Settings → Secrets and variables → Actions → Secrets** 設定 `ANTHROPIC_API_KEY`。若已有組織共用金鑰，確認這個儲存庫有使用權限。
+3. 從同一儲存庫的分支送出 PR。預設會審查並以繁體中文留言，再次推送會追蹤前次發現。預設不會改檔、開單、合併或刪分支。
+
+工作流程在 GitHub.com 的 Ubuntu runner 執行。使用端不必增加套件或建置檔。自動修正後需要哪些工具、服務及檢查，交由使用端的驗證指令決定。
 
 ## PR 審查分級
 
@@ -16,52 +24,57 @@
 
 例如，一支 PR 有一項 Medium 和兩項 Low。啟用自動修正後，會處理 Medium，並可一併修正 Low。若重審只剩一項 Low，就能通過審查。啟用自動合併時，還要等必要檢查通過並為該項 Low 建立 Issue。開單失敗會暫停自動合併。
 
-[完整五級判準](scripts/claudereview/severity.md)會直接提供給 Claude，首審和重審都使用同一份內容。可透過 `AGENTS.md` 或 `rules_file` 補充專案規範。詳見[判定結果與後續處理](docs/flows/pr.md#審查結果與後續處理)。
+[完整五級判準](prompts/severity.md)會直接提供給 Claude，首審和重審都使用同一份內容。可透過 `AGENTS.md` 或 `rules_file` 補充專案規範。詳見[判定結果與後續處理](docs/flows/pr.md#審查結果與後續處理)。
 
-## 快速開始
+## 用儲存庫變數啟用功能
 
-1. 選擇下方範例，使用 `tian841224/ai-pr-workflow/.github/workflows/pr.yml@v1`。需要鎖定版本時，請把 `v1` 換成完整的提交 SHA。
-2. 在使用端把下方任一份範例複製到 `.github/workflows/ai-pr.yml`。修改 `branches` 以符合要審查的目標分支。
-3. 在使用端的 **Settings → Secrets and variables → Actions** 加入 `ANTHROPIC_API_KEY`。先用僅審查範例送一支小 PR，確認有繁中留言。再推送一次，確認有追蹤上一版的結果。
-4. 要啟用寫入功能時，先完成下方設定，再改用完整範例。避免與同一專案既有的審查、自動合併或刪分支流程重複執行。
+在 **Settings → Secrets and variables → Actions → Variables** 設定下列變數即可沿用同一份範本。所有開關留空時都關閉，填入 `true` 才會啟用。
 
-| 範例 | 用途 |
+| 功能 | 開關 | 需要的設定 |
+|---|---|---|
+| 自動修正 | `AI_PR_AUTOFIX` | GitHub App、可寫範圍與 `AI_PR_VERIFY` |
+| 逐項開單 | `AI_PR_TRACK_ISSUES` | 啟用 Issues 並設定必要檢查 |
+| 自動合併 | `AI_PR_AUTO_MERGE` | 同時開啟逐項開單、設定 GitHub App 和自動合併 |
+| 合併後刪分支 | `AI_PR_DELETE_BRANCH` | 先確認 `AI_PR_PROTECTED_BRANCHES` 已涵蓋所有長期分支 |
+
+| 變數 | 用途 |
 |---|---|
-| [僅審查](examples/review.yml) | 預設只審查與留言，無須 GitHub App |
-| [Node.js](examples/node.yml) | 完整流程，以 `npm ci` 和 `npm test` 驗證 |
-| [Go](examples/go.yml) | 完整流程，以 `go build`、`go vet` 和 `go test` 驗證 |
+| `AI_PR_MODEL`、`AI_PR_RULES_FILE`、`AI_PR_EXCLUDE` | 選填的模型、規範檔及審查排除清單。格式見下方的參數說明 |
+| `AI_PR_BRANCH`、`AI_PR_AUTHOR` | 可自動修正、開單和合併的目標分支與 PR 作者。預設為預設分支和儲存庫擁有者。組織儲存庫請填入實際帳號 |
+| `AI_PR_WRITE_DIRS` | 可寫的相對目錄，例如 `src,tests`。可和個別檔名擇一或合併使用 |
+| `AI_PR_WRITE_FILES` | 明確允許的個別檔案，例如根目錄的 `app.py`。不開放整個根目錄 |
+| `AI_PR_PROTECTED_PATHS` | 排除檔案或目錄，例如 `src/generated,src/vendor`。優先於可寫清單 |
+| `AI_PR_VERIFY` | 在套用修正後執行的 Bash 指令，可分行安裝相依套件、建置和驗證。必須能在乾淨的 Ubuntu runner 執行，失敗時結束碼須為非零 |
+| `AI_PR_PROTECTED_BRANCHES` | 預設 `main,master,develop,demo`。指定時取代預設清單。預設分支、目標分支與自動化分支一律保留 |
 
-共用版本與工具取自同一提交。若共用儲存庫是私有的，須允許使用端呼叫，並在呼叫端的 `secrets` 加上 `WORKFLOW_READ_TOKEN: ${{ secrets.WORKFLOW_READ_TOKEN }}`，提供只可讀取共用儲存庫內容的憑證。公開的共用儲存庫不需要這項設定。適用 GitHub.com，參見 [GitHub 共用工作流程](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)與 [job 欄位](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)。
+例如，程式都放在 `lib` 的專案可以設定 `AI_PR_WRITE_DIRS=lib`、`AI_PR_PROTECTED_PATHS=lib/generated`，並將 `AI_PR_VERIFY` 設為專案既有的 `make check`。另一個專案若只允許修改根目錄的 `index.js`，可只填 `AI_PR_WRITE_FILES=index.js`，驗證指令改用 `npm ci && npm test`。兩者都使用同一份範本。
 
-## 啟用自動化
+## 權限與使用條件
 
-- **授權範圍**　只有同一儲存庫的 OWNER、MEMBER、COLLABORATOR 可觸發審查，略過 Dependabot。自動修正、開單與合併再限制為一位作者和一個目標分支。組織儲存庫務必設定 `automation_author` 為實際 GitHub 帳號。
-- **修正與合併**　在使用端安裝 GitHub App。修正需要 Contents 寫入，合併另需 Pull requests 寫入。將 App ID 和 PEM 私鑰分別存成 `AUTOFIX_APP_ID`、`AUTOFIX_APP_PRIVATE_KEY`。App 身分推送可觸發下一輪 CI。使用端需要允許 App 推送短期分支。
+- **授權範圍**　只有同一儲存庫的 OWNER、MEMBER、COLLABORATOR 可觸發審查，略過 Dependabot。自動修正、開單與合併再限制為一位作者和一個目標分支。
+- **修正與合併**　在使用端安裝 GitHub App。修正需要 Contents 寫入，合併另需 Pull requests 寫入。將 App ID 和 PEM 私鑰分別存成 Actions Secrets 的 `AUTOFIX_APP_ID`、`AUTOFIX_APP_PRIVATE_KEY`。App 身分推送可觸發下一輪 CI。使用端需要允許 App 推送短期分支。
 - **開單與合併**　啟用 Issues，在目標分支設定必要檢查。不要把等待必要檢查的工作或依賴它的工作也設為必要檢查。自動合併另須啟用 Allow auto-merge 和 merge commits。流程會在審查前停用先前的自動合併。
 - **分支清理**　事件需包含 `closed`。啟用前先列出所有應保留的長期分支，並檢查 GitHub 自己的自動刪除分支設定。這項功能與 PR 作者、是否透過本工具合併無關。
 - **費用與資料**　差異、規範、前一份報告和修正工具讀到的專案內容可能送交 Anthropic。請先確認資料可提供給該服務，設定用量上限。寫入清單不限制讀取。不同問題可持續觸發新一輪修正。
 - **權限**　範例在呼叫端宣告共用流程各工作所需的權限上限，每項工作另行縮減。只有審查時會執行分流、審查與留言。限制可修改呼叫端 workflow 的人員，保護規範檔和分支。勿將機密寫在輸入或驗證指令中。
 
-## 參數
+## 直接設定 workflow 輸入
 
-| 參數 | 預設值與作用 |
+也可以在 `with` 直接填入 [pr.yml](.github/workflows/pr.yml) 的參數，沿用既有的 `automation_branch`、`automation_author`、`autofix`、`write_dirs`、`verify`、`track_issues`、`auto_merge`、`delete_branch` 和 `protected_branches`。另可指定下列選項。
+
+| 參數 | 用途 |
 |---|---|
-| `automation_branch`、`automation_author` | 儲存庫預設分支、擁有者 |
-| `model` | 沿用 `claude-sonnet-5-5`，可指定帳號可用且支援目前 API 請求格式的模型 |
-| `rules_file` | 自動讀取目標提交的 `AGENTS.md`，缺檔仍審查。若指定路徑則必須存在 |
-| `exclude` | 預設無排除，每行一個 Git glob，只影響審查差異 |
-| `autofix` | 預設關閉。開啟時須設定 `write_dirs` 和 `verify` |
-| `write_dirs` | 以逗號分隔的相對目錄，如 `src,tests`。不可寫根目錄、隱藏路徑、sqlcgen 或 agent 規則檔 |
-| `verify` | 在獨立 Ubuntu runner 的專案根目錄執行 Bash，可包含安裝工具與測試指令。須能在沒有私鑰的環境完成 |
-| `track_issues` | 預設關閉。必要檢查通過後，逐筆追蹤尚未解決的 Low 與 Suggestion |
-| `auto_merge` | 預設關閉，必須搭配 `track_issues` |
-| `delete_branch` | 預設關閉。只刪除同儲存庫已合併且提交未變的來源分支 |
-| `protected_branches` | 預設 `main,master,develop,demo`。以逗號分隔完整名稱，指定時取代預設清單。預設分支、PR 目標分支和自動化目標分支一律保留 |
+| `write_files`、`protected_paths` | 個別允許的檔案與禁止寫入的路徑。若未指定，從使用端的 `AI_PR_WRITE_FILES` 與 `AI_PR_PROTECTED_PATHS` 讀取。路徑清單用逗號分隔，使用相對路徑，不支援萬用字元 |
+| `model` | 預設 `claude-sonnet-5-5`，可指定帳號可用且支援目前請求格式的模型 |
+| `rules_file` | 預設讀取目標提交的 `AGENTS.md`，缺檔仍審查。自行指定時檔案必須存在 |
+| `exclude` | 每行一個 Git glob，只排除審查差異。限制修正範圍請使用可寫清單與保護清單 |
 
-## 驗證與停用
+共用版本與工具取自同一提交。若共用儲存庫是私有的，須允許使用端呼叫，並在呼叫端的 `secrets` 加上 `WORKFLOW_READ_TOKEN: ${{ secrets.WORKFLOW_READ_TOKEN }}`，提供只可讀取共用儲存庫內容的憑證。公開的共用儲存庫不需要這項設定。適用 GitHub.com，參見 [GitHub 共用工作流程](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)與 [job 欄位](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)。
+
+## 變更與停用
+
+若先前依賴內建的產生碼或資料庫目錄排除規則，請將需要保留的路徑列在 `protected_paths`。檢查專案特有的測試規則時，請把相應檢查納入 `verify`。詳見[自動化流程](docs/flows/pr.md)。
 
 使用一次性分支確認修正推送後會重新審查、Issue 重跑不重複建立、合併後只清除該分支。停用前取消進行中的工作和已排定的自動合併，再關閉使用端 workflow 或切回前一個 SHA。已推送的提交與已開的 Issue 需要另外處理。誤刪分支時可依合併 PR 的來源 SHA 重建。
-
-本機檢查見 [CI](.github/workflows/ci.yml)，需要 Go、Bash、Python 及 PyYAML、jq、Node.js 和 npm。Windows 請將 Git Bash 的 bin 放在 PATH 前端，並提供 jq.exe。完整測試包含 Linux 的符號連結與換行檔名案例。
 
 [架構](docs/architecture.md) · [處理流程與失敗復原](docs/flows/pr.md)

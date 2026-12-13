@@ -11,13 +11,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - run: test -z "$(gofmt -l scripts)"
-      - run: go vet ./...
-      - run: go test -race ./...
       - run: python3 -m pip install PyYAML==6.0.3
       - run: python3 tests/workflow_test.py
-      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/*.yml examples/*.yml
+      - name: Check workflows
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 .github/workflows/*.yml examples/*.yml
+      - name: Check inline JavaScript syntax
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, yaml
+          for file in Path("actions").glob("*/action.yml"):
+              steps = yaml.safe_load(file.read_text())["runs"]["steps"]
+              for step in steps:
+                  command, _, block = step["run"].partition("<<'JS'\n")
+                  if block:
+                      mode = ["--input-type=module"] if "--input-type=module" in command else []
+                      subprocess.run(["node", *mode, "--check"], input=block.split("\nJS")[0], text=True, check=True)
+          PY

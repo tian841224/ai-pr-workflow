@@ -82,37 +82,13 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("deleted", run(script, env, self.root))
         self.assertIn("deleted", run(script, {**env, "CURRENT": "a"*40}, self.root))
 
-    def test_examples(self):
+    def test_example(self):
         contract = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["workflow_call"]
-        for name in ("review", "node", "go"):
-            example = ROOT / "examples" / (name + ".yml")
-            job = yaml.safe_load(example.read_text(encoding="utf-8"))["jobs"]["ai"]
-            self.assertIn("/.github/workflows/pr.yml@", job["uses"])
-            self.assertFalse(set(job.get("with", {})) - set(contract["inputs"]))
-            self.assertFalse(set(job["secrets"]) - set(contract["secrets"]))
-            if name == "review":
-                self.assertFalse(job.get("with"))
-                continue
-            inputs = job["with"]
-            self.assertTrue(inputs["track_issues"] and inputs["auto_merge"])
-            self.assertTrue(inputs["write_dirs"])
-            if name == "node":
-                (self.root / "package.json").write_text('{"scripts":{"test":"node --test"}}')
-                (self.root / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{}}')
-                (self.root / "sample.test.js").write_text('require("node:fs").writeFileSync("ran","ok")')
-                run(step("verify", "check"), {"VERIFY": inputs["verify"]}, self.root)
-                self.assertEqual((self.root / "ran").read_text(), "ok")
-            else:
-                self.assertEqual(inputs["automation_branch"], "main")
-                self.assertIn("go test ./...", inputs["verify"])
-
-    def test_go_project(self):
-        (self.root / "go.mod").write_text("module example.org/site\n\ngo 1.24\n")
-        (self.root / "demo_test.go").write_text(
-            'package demo\nimport "testing"\nfunc TestDemo(t *testing.T) {}\n')
-        example = yaml.safe_load((ROOT / "examples/go.yml").read_text(encoding="utf-8"))
-        verify = example["jobs"]["ai"]["with"]["verify"]
-        run(step("verify", "check"), {"VERIFY": verify}, self.root)
+        example = ROOT / "examples/ai-pr.yml"
+        job = yaml.safe_load(example.read_text(encoding="utf-8"))["jobs"]["ai"]
+        self.assertIn("/.github/workflows/pr.yml@", job["uses"])
+        self.assertFalse(set(job["with"]) - set(contract["inputs"]))
+        self.assertFalse(set(job["secrets"]) - set(contract["secrets"]))
 
     def test_failure_notice(self):
         fake = """
@@ -187,10 +163,12 @@ class Workflow(unittest.TestCase):
         """
         report = """<!-- claude-pr-review v=1 commit=%s -->
 ---
+review_version: 1
+reviewed_commit: "%s"
 verdict: pass
 counts: {critical: 0, high: 0, medium: 0, low: 2, suggestion: 0}
 findings:
-""" % ("a"*40)
+""" % ("a"*40, "a"*40)
         for number in (1, 2):
             report += f"""  - id: F{number}
     severity: Low
@@ -221,7 +199,12 @@ findings:
             reports.write_text(json.dumps(comments + [{**comments[0], "id": 56}]))
             run(guard, env, ROOT, False)
             reports.write_text(json.dumps(comments))
-        issue = fake + step("issues", "track")
+        parser = yaml.safe_load((ROOT / "actions/report/action.yml").read_text(encoding="utf-8"))
+        setup, parse = parser["runs"]["steps"]
+        run(setup["run"], env, ROOT)
+        env["PURPOSE"] = "issues"
+        issue = "\n".join([fake, step("issues", "required"), step("issues", "guard"),
+                           "(\n" + parse["run"] + "\n)", step("issues", "track")])
         merge = fake + step("merge", "enable")
         edited = [{**comments[0], "body": original.replace('"title"', '"edited"', 1)}]
         reports.write_text(json.dumps(edited))

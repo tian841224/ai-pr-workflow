@@ -1,0 +1,130 @@
+name: Review report
+description: 核對五級報告，計算判定結果或產生修正與開單資料
+inputs:
+  purpose:
+    description: review、fix 或 issues
+    required: true
+outputs:
+  verdict:
+    description: pass、needs_changes 或 unknown
+    value: ${{ steps.parse.outputs.verdict }}
+  repeat:
+    description: 同一問題連續四個提交未解決
+    value: ${{ steps.parse.outputs.repeat }}
+runs:
+  using: composite
+  steps:
+    - name: 取得固定版本的 YAML 解析器並核對內容
+      shell: bash
+      run: |
+        mkdir "$RUNNER_TEMP/parser"
+        cd "$RUNNER_TEMP/parser"
+        curl --fail --silent --show-error --retry 2 https://registry.npmjs.org/yaml/-/yaml-2.8.3.tgz -o yaml.tgz
+        digest=$(openssl dgst -sha512 -binary yaml.tgz | base64 -w0)
+        [[ "$digest" == 'AvbaCLOO2Otw/lW5bmh9d/WEdcDFdQp2Z2ZUH3pX9U2ihyUY0nvLv7J6TrWowklRGPYbB/IuIMfYgxaCPg5Bpg==' ]]
+        tar -xzf yaml.tgz
+    - id: parse
+      shell: bash
+      env:
+        PURPOSE: ${{ inputs.purpose }}
+      run: |
+        cd "$RUNNER_TEMP/parser"
+        node <<'JS'
+        const fs = require('node:fs')
+        const { parseDocument } = require('./package')
+        const { HEAD_SHA, PURPOSE, PR_NUMBER, GITHUB_REPOSITORY, REPORT, GITHUB_OUTPUT } = process.env
+        const levels = ['Critical','High','Medium','Low','Suggestion']
+        const fields = ['summary','background','impact','recommendation','verification']
+        const privateNote = '需在本機確認'
+        const marker = /^<!-- claude-pr-review v=([1-9]\d{0,5}) commit=([a-f0-9]{7,40}) -->\n/
+        const read = file => fs.readFileSync('../' + file, 'utf8').replaceAll('\r\n', '\n')
+        const single = s => typeof s === 'string' && s.trim() && !/[\x00-\x1f\x7f]/.test(s)
+        function check(ok) { if (!ok) throw Error('無法確認審查報告，暫停自動化') }
+
+        function parse(body) {
+          const [, version, sha] = body.match(marker) || []
+          const front = body.replace(marker, '').match(/^---\n([\s\S]*?)\n---[ \t]*\n(?!模型：)/)
+          check(sha && front && !body.split('\n').slice(-6).some(l => l.startsWith('> 回覆超過長度上限')))
+          const doc = parseDocument(front[1], { uniqueKeys: true, prettyErrors: false })
+          check(!doc.errors.length && !doc.warnings.length)
+          const r = doc.toJS({ maxAliasCount: 0 })
+          check(r.reviewed_commit === sha && r.review_version === Number(version) && Array.isArray(r.findings))
+          const seen = new Set(), required = [], optional = []
+          const counts = Object.fromEntries(levels.map(l => [l.toLowerCase(), 0]))
+          for (const f of r.findings) {
+            check(single(f.id) && /^F[1-9]\d*$/.test(f.id) && !seen.has(f.id))
+            seen.add(f.id)
+            check(levels.includes(f.severity) && ['open','fixed','invalid'].includes(f.status))
+            check(single(f.file) && Number.isSafeInteger(f.line) && f.line > 0)
+            const details = fields.map(k => f[k])
+            if (details.some(v => String(v).trim() === privateNote)) check(details.every(v => v === privateNote))
+            if (f.status !== 'open') continue
+            counts[f.severity.toLowerCase()]++
+            if (levels.indexOf(f.severity) < 3) required.push(f)
+            else {
+              check(details.every((v,i) => single(v) && [...v].length <= (i ? 300 : 80)))
+              optional.push(f)
+            }
+          }
+          check(Object.keys(counts).every(k => r.counts[k] === counts[k]))
+          check(r.verdict === (required.length ? 'needs_changes' : 'pass'))
+          return { sha, verdict: r.verdict, required, optional }
+        }
+
+        // 同一提交只取最新一份。追蹤相同編號、路徑和等級的未解決問題。
+        function repeated(current) {
+          const seen = new Set([current.sha])
+          let common = current.required
+          for (const body of JSON.parse(read('history.json')).reverse()) {
+            if (!common.length) return false
+            const sha = body.match(marker)?.[2]
+            if (seen.has(sha)) continue
+            let prior
+            try { prior = parse(body) } catch { return false }
+            seen.add(sha)
+            common = common.filter(f => prior.required.some(p =>
+              p.id === f.id && p.file === f.file && p.severity === f.severity))
+            if (seen.size === 4) return common.length > 0
+          }
+          return false
+        }
+
+        // 將模型欄位當成純文字，保留固定的追蹤標記和報告連結。
+        function plain(s) {
+          return s.replace(/[@#<>\x60\[\]]/g, c => c === '\x60' ? 'ˋ' : String.fromCharCode(c.charCodeAt(0) + 0xfee0))
+            .replaceAll('://', '：//').replace(/\b(www)\./gi, '$1．')
+        }
+        function issue(f) {
+          const key = '<!-- review-issue pr=' + PR_NUMBER + ' id=' + f.id + ' -->'
+          const title = '[' + f.severity + '] ' + plain(f.summary) + '（PR #' + PR_NUMBER + ' ' + f.id + '）'
+          const headings = ['背景', '問題與影響', '建議作法', '驗收條件']
+          const details = f.summary === privateNote ? '涉及安全性，請在本機核對位置與驗證結果。' :
+            headings.map((h,i) => '## ' + h + '\n\n' + plain(f[fields[i+1]])).join('\n\n')
+          const url = 'https://github.com/' + GITHUB_REPOSITORY + '/pull/' + PR_NUMBER + '#issuecomment-' + REPORT
+          const body = [key, plain(f.summary), details, '位置 `' + plain(f.file) + ':' + f.line + '`',
+            '[PR #' + PR_NUMBER + ' 的審查報告 · ' + f.id + '](' + url + ') · 提交 `' + HEAD_SHA + '`'].join('\n\n')
+          return JSON.stringify({ title, body })
+        }
+
+        const body = read('report.md')
+        let result
+        try { result = parse(body) } catch {
+          check(PURPOSE === 'review')
+          if (body.startsWith('<!--')) {
+            const truncated = body.includes('> 回覆超過長度上限')
+            fs.writeFileSync('../report.md', truncated ? '審查報告遭截斷，已停止自動化。' : '審查報告格式或內容不符，已停止自動化。')
+          }
+          fs.appendFileSync(GITHUB_OUTPUT, 'verdict=unknown\nrepeat=false\n')
+          process.exit(0)
+        }
+        check(result.sha === HEAD_SHA)
+        if (PURPOSE === 'review') {
+          fs.appendFileSync(GITHUB_OUTPUT, 'verdict=' + result.verdict + '\nrepeat=' + repeated(result) + '\n')
+        } else if (PURPOSE === 'fix') {
+          check(result.verdict === 'needs_changes')
+          fs.writeFileSync('../targets.json', JSON.stringify(result))
+        } else {
+          check(PURPOSE === 'issues' && result.verdict === 'pass' && /^[1-9]\d*$/.test(REPORT) && /^[1-9]\d*$/.test(PR_NUMBER))
+          fs.writeFileSync('../requests.jsonl', result.optional.map(issue).join('\n') + '\n')
+        }
+        JS

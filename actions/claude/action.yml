@@ -1,0 +1,238 @@
+name: Claude PR
+description: 使用同版提示詞審查差異或在指定範圍產生修正
+inputs:
+  mode:
+    required: true
+    description: review 或 fix
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        node --input-type=module <<'JS'
+        import fs from 'node:fs'
+        import { dirname } from 'node:path'
+        const { RUNNER_TEMP: tmp, GITHUB_WORKSPACE: ws, HEAD_SHA: head, AI_MODEL, MODE } = process.env
+        const read = path => fs.readFileSync(path, 'utf8')
+        const prompt = name => read(ws + '/tools/prompts/' + name + '.md')
+        const model = AI_MODEL?.trim() || 'claude-sonnet-5-5'
+        const user = content => ({ role: 'user', content })
+        const escape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        const text = blocks => blocks.filter(b => b.type === 'text').map(b => b.text).join('').trim()
+        function check(ok, reason) { if (!ok) throw new Error(reason) }
+
+        async function ask(system, messages, tools) {
+          const res = await fetch('https://api.anthropic.com/v1/messages', {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(tools ? 300000 : 1200000),
+            headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY,
+              'anthropic-version': '2026-10-21', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
+            body: JSON.stringify({ model, system, messages, tools, max_tokens: tools ? 32000 : 16000,
+              output_config: { effort: 'high' }, fallbacks: 'default' })
+          })
+          check(res.ok, 'Claude API HTTP ' + res.status)
+          let size = 0
+          const chunks = []
+          for await (const chunk of res.body) {
+            size += chunk.length
+            check(size <= (tools ? 8 : 4) * 1024 ** 2, '回應超過大小上限')
+            chunks.push(chunk)
+          }
+          const result = JSON.parse(Buffer.concat(chunks).toString())
+          check(['tool_use','end_turn','max_tokens','stop_sequence'].includes(result.stop_reason), '未取得完整回應')
+          return result
+        }
+
+        async function review() {
+          const diff = tmp + '/pr.diff', size = fs.statSync(diff).size
+          if (size > 800000) return '差異超過 800,000 位元組，這次未執行自動審查。'
+          if (!read(diff).trim()) return '沒有可審查的差異。'
+          const footer = '\n\n---\n模型：'
+          const prior = JSON.parse(read(tmp + '/history.json')).at(-1) || ''
+          const marker = prior.match(/^<!-- claude-pr-review v=(\d{1,6}) commit=[a-f0-9]{7,40} -->\r?\n/)
+          const previous = marker && Buffer.byteLength(prior) <= 200000 ? Number(marker[1]) : 0
+          const system = prompt('review').replace('{{severity}}', () => prompt('severity')) + '\n' + read(tmp + '/rules')
+          let content = '審查的 commit：' + head + '\nreview_version: ' + (previous + 1) + '\n'
+          if (previous) content += '<previous_report>\n' + escape(prior.split(footer)[0]) + '\n</previous_report>\n'
+          const reply = await ask(system, [user(content + '<diff>\n' + escape(read(diff)) + '\n</diff>')])
+          const body = text(reply.content).split(footer)[0]
+          check(body && reply.stop_reason !== 'tool_use', '未取得審查內容')
+          const chars = [...body]
+          const truncated = chars.length > 65000 || reply.stop_reason === 'max_tokens'
+          const note = truncated ? '\n\n> 回覆超過長度上限，內容不完整。' : ''
+          return '<!-- claude-pr-review v=' + (previous + 1) + ' commit=' + head + ' -->\n' +
+            chars.slice(0, 65000).join('') + note + footer + (reply.model || model) + '｜effort：high'
+        }
+
+        // 所有工具共用同一條路徑邊界。逐層拒絕符號連結，包含指向不存在檔案的連結。
+        function safe(path) {
+          return typeof path === 'string' && !/[\\\x00-\x1f\x7f]|^[A-Za-z]:/.test(path) &&
+            path.split('/').every(p => p && !['.', '..', '.git'].includes(p.toLowerCase()))
+        }
+        function writableName(path) {
+          return safe(path) && path.split('/').every(p => !/^\.|[. ]$|^(agents|claude|gemini|skill)\.md$/i.test(p))
+        }
+        function paths(value, dirs = false) {
+          if (!value?.trim()) return []
+          return value.split(',').map(item => {
+            const p = item.trim().replace(/\/$/, '')
+            check(writableName(p), '請設定明確且可寫入的相對路徑')
+            return dirs ? p + '/' : p
+          })
+        }
+        function info(path) {
+          if (path === '.') return fs.statSync('.')
+          check(safe(path), '路徑不合法')
+          let current = '', stat
+          for (const part of path.split('/')) {
+            current += (current ? '/' : '') + part
+            stat = fs.lstatSync(current, { throwIfNoEntry: false })
+            check(!stat?.isSymbolicLink(), '不允許存取符號連結')
+            if (!stat) break
+          }
+          return stat
+        }
+        function file(path) {
+          const stat = info(path)
+          check(stat?.isFile() && stat.size <= 200000, '需要 200,000 位元組以內的文字檔')
+          const s = read(path)
+          check(!/[\x00\ufffd]/.test(s), '僅支援 UTF-8 文字檔')
+          return s
+        }
+        function children(path) {
+          return fs.readdirSync(path, { withFileTypes: true }).filter(d => d.name !== '.git' && !d.isSymbolicLink())
+        }
+        function search(path, pattern, hits = []) {
+          check(pattern && [...pattern].length <= 200, '搜尋字串長度須為 1 至 200 字')
+          if (info(path)?.isDirectory()) {
+            for (const d of children(path)) {
+              if (hits.length >= 50) break
+              search(path === '.' ? d.name : path + '/' + d.name, pattern, hits)
+            }
+          } else {
+            let s
+            try { s = file(path) } catch { return hits }
+            for (const [i, line] of s.split('\n').entries()) {
+              if (line.includes(pattern)) hits.push(path + ':' + (i + 1) + ': ' + line.trim().slice(0, 200))
+              if (hits.length >= 50) break
+            }
+          }
+          return hits
+        }
+
+        const schemas = {
+          list_dir: ['列出目錄，根目錄用 .', 'path'],
+          read_file: ['讀取完整文字檔', 'path'],
+          search: ['在檔案或目錄搜尋字串，最多 50 筆', 'pattern', 'path'],
+          edit_file: ['取代唯一出現的原文', 'path', 'old_text', 'new_text'],
+          write_file: ['新增文字檔', 'path', 'content']
+        }
+        const tools = Object.entries(schemas).map(([name, [description, ...keys]]) => ({
+          name, description, input_schema: { type: 'object', additionalProperties: false,
+            properties: Object.fromEntries(keys.map(k => [k, { type: 'string' }])),
+            required: name === 'search' ? ['pattern'] : keys }
+        }))
+
+        function workspace(allowed) {
+          const originals = new Map()
+          let total = 0
+          function execute({ name, input: { path = '.', pattern, old_text, new_text, content } }) {
+            if (name === 'read_file') return file(path)
+            if (name === 'search') return search(path, pattern).join('\n') || '沒有符合的內容'
+            if (name === 'list_dir') {
+              check(info(path)?.isDirectory(), '需要目錄')
+              return children(path).slice(0, 200).map(d => d.name + (d.isDirectory() ? '/' : '')).join('\n')
+            }
+            check(allowed(path), '不允許寫入此路徑')
+            const before = info(path) ? file(path) : null
+            if (name === 'edit_file') {
+              check(before !== null && typeof old_text === 'string' && old_text && before.includes(old_text) &&
+                before.indexOf(old_text) === before.lastIndexOf(old_text), '原文必須恰好出現一次')
+              check(typeof new_text === 'string', '缺少取代文字')
+              content = before.replace(old_text, () => new_text)
+            } else check(name === 'write_file' && before === null, '修改既有檔案請用 edit_file')
+            check(typeof content === 'string' && !content.includes('\0') && Buffer.byteLength(content) <= 200000, '檔案內容不符限制')
+            const cost = Buffer.byteLength(name === 'edit_file' ? new_text : content)
+            check((originals.has(path) || originals.size < 20) && total + cost <= 1000000, '本輪寫入超過上限')
+            if (before !== null) {
+              const count = (s, re) => (s.match(re) || []).length
+              const tests = /^\s*(?:(?:async\s+)?(?:def|func|function)\s+test\w*|(?:test|it))\s*\(/gim
+              const skip = /(?:\.|@|\b)(?:skip(?:now|f|if)?|ignore|xit|xtest)\s*[(\[]/gi
+              const isTest = count(before, tests) || /(^|[._/-])(tests?|specs?)([._/-]|$)/i.test(path)
+              check(!isTest || (count(content, tests) >= count(before, tests) && count(content, skip) <= count(before, skip)),
+                '不可減少測試或新增略過測試的標記')
+            }
+            fs.mkdirSync(dirname(path), { recursive: true })
+            fs.writeFileSync(path, content)
+            if (!originals.has(path)) originals.set(path, before)
+            total += cost
+            return '已寫入 ' + path
+          }
+          return { execute, changed: () => [...originals.keys()].filter(p => file(p) !== originals.get(p)) }
+        }
+
+        function validMessage(message) {
+          const [title, blank, ...lines] = message.split('\n')
+          return Buffer.byteLength(message) <= 4000 && [...title].length <= 100 &&
+            /^(feat|fix|refactor|docs|test|chore)(\([^()\s]+\))?: \S/.test(title) && !/[.。]$/.test(title.trim()) &&
+            blank === '' && lines.some(Boolean) && lines.every(l => !l || /^- \S/.test(l)) &&
+            !/[\x00-\x09\x0b-\x1f]|\x60{3}|(^|[^\w.])@[\da-z]|#\d|github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d/im.test(message) &&
+            !/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks:\s*true|^\s*((co-authored-by|signed-off-by|claude-session)\s*:|generated with)/im.test(message)
+        }
+
+        async function fix() {
+          const dirs = paths(process.env.WRITE_DIRS, true), files = paths(process.env.WRITE_FILES)
+          const blocked = paths(process.env.PROTECTED_PATHS)
+          if (process.env.RULES_FILE) blocked.push(process.env.RULES_FILE.replace(/^\.\//, ''))
+          check(dirs.length || files.length, '請設定 write_dirs 或 write_files')
+          const allowed = p => writableName(p) && (files.includes(p) || dirs.some(d => p.startsWith(d))) &&
+            !blocked.some(b => p === b || p.startsWith(b + '/'))
+          const { required, optional } = JSON.parse(read(tmp + '/targets.json'))
+          check(required.length, '沒有必修項目')
+          const ids = required.concat(optional.filter(f => allowed(f.file)).slice(0, 5)).map(f => f.id)
+          const report = read(tmp + '/report.md')
+          check(Buffer.byteLength(report) <= 200000, '報告過大')
+          const messages = [user('<report>\n' + escape(report) + '\n</report>\n要修的編號：' + ids.join('、') +
+            '\n可寫範圍：' + [...dirs, ...files].join('、') + '\n保護範圍：' + blocked.join('、'))]
+          const system = prompt('fix'), box = workspace(allowed)
+          process.chdir(ws + '/pr')
+          let truncated = 0, rewrites = 0
+          for (let turn = 0; turn < 25; turn++) {
+            const { content, stop_reason } = await ask(system, messages, tools)
+            if (stop_reason === 'max_tokens') {
+              check(++truncated <= 2, '連續截斷次數過多')
+              messages.push(user('回覆遭截斷，這次操作沒有生效。請用 edit_file 分段修改或縮短提交訊息。'))
+              continue
+            }
+            truncated = 0
+            messages.push({ role: 'assistant', content })
+            const calls = content.filter(b => b.type === 'tool_use')
+            if (stop_reason === 'tool_use') {
+              check(calls.length, '缺少工具操作')
+              messages.push(user(calls.map(call => {
+                const result = { type: 'tool_result', tool_use_id: call.id }
+                try { return { ...result, content: box.execute(call) } }
+                catch (err) { return { ...result, is_error: true, content: err.code || err.message } }
+              })))
+              continue
+            }
+            const changed = box.changed(), message = text(content).replaceAll('\r\n', '\n')
+            check(changed.length && !calls.length, '未取得可用的修正')
+            if (!validMessage(message)) {
+              check(++rewrites <= 2, '提交訊息格式不符')
+              messages.push(user('只重寫提交訊息，請依指定格式給標題、空行和條列內文。'))
+              continue
+            }
+            fs.writeFileSync(tmp + '/changed.txt', changed.join('\n') + '\n')
+            fs.writeFileSync(tmp + '/commit-message.txt', message + '\n')
+            return
+          }
+          throw new Error('超過 25 輪仍未完成')
+        }
+
+        check(/^[a-f0-9]{40}$/.test(head) && process.env.ANTHROPIC_API_KEY, '缺少提交或 API 金鑰')
+        if (MODE === 'review') fs.writeFileSync(tmp + '/report.md', await review())
+        else if (MODE === 'fix') await fix()
+        else throw new Error('操作不明')
+        JS
