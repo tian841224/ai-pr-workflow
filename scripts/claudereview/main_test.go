@@ -316,6 +316,8 @@ func TestRunLaterReviewVerifiesAndTracksPreviousReport(t *testing.T) {
 	content := userContent(t, request)
 	require.Contains(t, content, "<previous_report>")
 	require.Contains(t, content, "上一版發現：F1 缺少授權")
+	require.Contains(t, system, "即使上一版問題已全數結案，也要在 findings 保留原編號及 fixed 或 invalid 狀態")
+	require.Contains(t, system, "沒有新發現且沒有舊項目要追蹤時，才填 findings: []")
 	require.Contains(t, content, "+再新增")
 }
 
@@ -462,6 +464,49 @@ func TestRunUsesOnlyCallerProjectRules(t *testing.T) {
 			require.NotContains(t, prompt, "sqlcgen")
 			require.NotRegexp(t, `\b[A-Za-z]+Policy\b|\b[a-z]+/[a-z]+\b|\b[a-z]+\.[a-z]+\b`, prompt)
 			require.Contains(t, userContent(t, request), "+export const answer = 42")
+		})
+	}
+}
+
+func TestRunSendsFiveLevelRubric(t *testing.T) {
+	for _, tc := range []struct {
+		name, rules, previous string
+	}{
+		{"首審沒有自訂規範", "", ""},
+		{"重審附加自訂規範", "公開函式應附使用範例", "<!-- claude-pr-review v=1 commit=1111111 -->\n上一版報告"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request map[string]any
+			server := capture(t, &request)
+			diff, path := inputs(t, "+change")
+			require.NoError(t, os.WriteFile(path, []byte(tc.rules), 0o600))
+			in := reviewInput{DiffPath: diff, RulesPath: path, Commit: testCommit}
+			if tc.previous != "" {
+				in.PreviousPath = writePrevious(t, tc.previous)
+			}
+			require.NoError(t, run(t.Context(), server.URL, testKey, in, io.Discard))
+			prompt, rules, ok := strings.Cut(request["system"].(string), "專案規範：\n")
+			require.True(t, ok)
+			require.Equal(t, tc.rules, rules)
+
+			criteria := []struct{ level, example string }{
+				{"Critical", "撤銷權限"},
+				{"High", "重複寫入"},
+				{"Medium", "關鍵斷言"},
+				{"Low", "重複邏輯"},
+				{"Low", "命名不清"},
+				{"Suggestion", "替代方案"},
+			}
+			for _, c := range criteria {
+				_, body, found := strings.Cut(prompt, "## "+c.level+"（")
+				require.True(t, found, "缺少 %s 判準", c.level)
+				section, _, _ := strings.Cut(body, "\n## ")
+				require.Contains(t, section, c.example, c.level)
+			}
+			rubric, err := os.ReadFile("severity.md")
+			require.NoError(t, err)
+			require.NotEmpty(t, rubric)
+			require.Equal(t, 1, strings.Count(prompt, string(rubric)))
 		})
 	}
 }

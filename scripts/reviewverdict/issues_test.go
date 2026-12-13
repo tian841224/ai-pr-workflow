@@ -187,3 +187,23 @@ func TestIssueRequestsSeparatePublicAndPrivateDetails(t *testing.T) {
 	require.NotContains(t, private["body"], "不公開的內容")
 	require.NotContains(t, private["body"], "刪除回傳")
 }
+
+func TestIssueRequestsTrackAllSixLowFindings(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "owner/repo")
+	var items, want []string
+	for _, id := range []string{"F1", "F2", "F3", "F4", "F5", "F6"} {
+		items = append(items, finding(id, "Low", "open")+issueDetails+"    summary: 維護建議 "+id+"\n")
+		want = append(want, "<!-- review-issue pr=53 id="+id+" -->")
+	}
+	body := report("pass", "{critical: 0, high: 0, medium: 0, low: 6, suggestion: 0}", items...)
+	var out bytes.Buffer
+	require.NoError(t, issueRequests(trackingComments(t, body), "abc1234", "53", strings.NewReader("[]"), &out))
+	var markers []string
+	for line := range strings.Lines(out.String()) {
+		var req map[string]string
+		require.NoError(t, json.Unmarshal([]byte(line), &req))
+		marker, _, _ := strings.Cut(req["body"], "\n")
+		markers = append(markers, marker)
+	}
+	require.ElementsMatch(t, want, markers)
+}

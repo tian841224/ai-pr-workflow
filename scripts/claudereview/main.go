@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -64,14 +65,11 @@ const followUpReviewPhases = `審查流程（V2+）：使用者訊息的 <previo
 
 `
 
-// severityAndOutput 定義五級嚴重度、各級具體檢查項目與輸出格式。
-const severityAndOutput = `嚴重等級（依序由高到低；沒有發現的等級省略，完全沒有問題就直接說明）：
-- **Critical（必修）** 存取控制（Access control）失效、洩漏機密或個資、無法復原的資料損壞。
-- **High（應修）** 特定條件下產生錯誤結果、交易不完整、重試缺少冪等保護，或破壞性變更缺乏範圍限制與試跑機制。
-- **Medium（建議修）** 介面契約不一致、錯誤處理不完整、缺少重要行為測試或移除關鍵斷言。等價的測試重構不列為問題。
-- **Low（可選）** 可具體改善的命名、可讀性、重複邏輯或註解。
-- **Suggestion（純建議）** 非必要的替代方案或未來擴充建議。
+//go:embed severity.md
+var severityRubric string
 
+const outputInstructions = `
+報告按嚴重等級由高到低排列，省略沒有發現的等級。即使上一版問題已全數結案，也要在 findings 保留原編號及 fixed 或 invalid 狀態。沒有新發現且沒有舊項目要追蹤時，才填 findings: []，本文簡短說明即可。
 輸出格式：報告的頁尾由程式附加（內容是模型與 effort），不要自己寫頁尾，也不要照抄上一版的頁尾。整份回覆以 YAML frontmatter 開頭，接著是人類可讀的報告。frontmatter 欄位：
 ---
 review_version: <版本，V1 為 1，之後每次加一>
@@ -238,7 +236,7 @@ func run(ctx context.Context, url, apiKey string, in reviewInput, out io.Writer)
 	body, err := json.Marshal(request{
 		Model:        model,
 		MaxTokens:    maxTokens,
-		System:       commonInstructions + phases + severityAndOutput + string(rules),
+		System:       commonInstructions + phases + severityRubric + outputInstructions + string(rules),
 		Messages:     []message{{Role: "user", Content: user}},
 		OutputConfig: map[string]string{"effort": effort},
 		// 安全分類器拒答時由 API 改用備援模型
