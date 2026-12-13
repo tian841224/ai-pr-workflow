@@ -96,8 +96,11 @@ flowchart TD
 
 | 參數 | 用途 |
 |---|---|
-| `write_files`、`protected_paths` | 個別允許的檔案與禁止寫入的路徑。若未指定，從使用端的 `AI_PR_WRITE_FILES` 與 `AI_PR_PROTECTED_PATHS` 讀取。路徑清單用逗號分隔，使用相對路徑，不支援萬用字元 |
+| `write_files`、`protected_paths` | 個別允許的檔案與禁止寫入的路徑。若未指定，從使用端的 `AI_PR_WRITE_FILES` 與 `AI_PR_PROTECTED_PATHS` 讀取。以逗號分隔相對路徑。`write_files` 只接受個別檔案，`protected_paths` 也接受含 `*` 或 `**` 的 glob，例如 `**/generated/**` |
 | `model` | 預設 `claude-sonnet-5-5`，可指定帳號可用且支援目前請求格式的模型 |
+| `review_max_tokens` | 審查輸出上限，預設 16,000。請依模型支援的上限調整，PR 留言仍限制在約 65,000 個字元 |
+| `review_timeout_seconds` | 單次審查請求的逾時秒數，預設 1,200，接受 1 到 1,499 的整數 |
+| `reset_on_review` | 預設關閉。開啟時，所有符合審查條件的 PR 都會[重設上一輪狀態](docs/flows/pr.md#steps)，不會擴大修正、開單或合併權限 |
 | `rules_file` | 預設讀取目標提交的 `AGENTS.md`，缺檔仍審查。自行指定時檔案必須存在 |
 | `exclude` | 每行一個 Git glob，只排除審查差異。限制修正範圍請使用可寫清單與保護清單 |
 | `optional_fix_exclude` | 只從順帶修正清單排除符合路徑的 Low 和 Suggestion。未填時使用 `AI_PR_OPTIONAL_FIX_EXCLUDE` |

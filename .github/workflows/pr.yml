@@ -11,6 +11,18 @@ on:
         description: 可自動處理的 PR 作者，留空使用儲存庫擁有者
       model:
         type: string
+      review_max_tokens:
+        type: number
+        default: 16000
+        description: 單次審查的輸出 token 上限
+      review_timeout_seconds:
+        type: number
+        default: 1200
+        description: 單次審查 API 請求的逾時秒數
+      reset_on_review:
+        type: boolean
+        default: false
+        description: 將重設範圍擴大至所有符合審查條件的 PR
       autofix:
         type: boolean
         default: false
@@ -22,7 +34,7 @@ on:
         description: 允許修正的個別相對檔名，以逗號分隔
       protected_paths:
         type: string
-        description: 禁止修正的檔案或目錄，優先於允許清單，以逗號分隔
+        description: 禁止修正的檔案或目錄，支援 * 與 **，以逗號分隔
       optional_fix_exclude:
         type: string
         description: 只排除 Low 和 Suggestion 的順帶修正，每行一個相對路徑 glob
@@ -165,7 +177,7 @@ jobs:
 
   reset:
     needs: route
-    if: needs.route.outputs.automate == 'true'
+    if: needs.route.outputs.automate == 'true' || (inputs.reset_on_review && needs.route.outputs.review == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -201,8 +213,11 @@ jobs:
             exit 1
           fi
 
-      - name: 人工推送時移除 needs-human
-        if: inputs.autofix && github.event.sender.type == 'User' && github.event.action == 'synchronize'
+      - name: 人工更新時移除 needs-human
+        if: >-
+          github.event.sender.type == 'User' &&
+          ((inputs.reset_on_review && github.event.action != 'ready_for_review') ||
+           (inputs.autofix && github.event.action == 'synchronize'))
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -269,6 +284,8 @@ jobs:
           mode: review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REVIEW_MAX_TOKENS: ${{ inputs.review_max_tokens }}
+          REVIEW_TIMEOUT_SECONDS: ${{ inputs.review_timeout_seconds }}
       - id: parse
         uses: ./tools/actions/report
         with:
@@ -409,6 +426,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      PROTECTED_PATHS: ${{ inputs.protected_paths || vars.AI_PR_PROTECTED_PATHS }}
       OPTIONAL_FIX_EXCLUDE: ${{ inputs.optional_fix_exclude || vars.AI_PR_OPTIONAL_FIX_EXCLUDE }}
     permissions:
       contents: read
@@ -426,8 +444,8 @@ jobs:
         env:
           VERIFY: ${{ inputs.verify }}
         run: '[[ -n "${VERIFY//[[:space:]]/}" ]] || { echo "缺少 verify"; exit 1; }'
-      - name: 設定選修路徑比對所需的 Node.js
-        if: env.OPTIONAL_FIX_EXCLUDE != ''
+      - name: 設定路徑比對所需的 Node.js
+        if: env.OPTIONAL_FIX_EXCLUDE != '' || contains(env.PROTECTED_PATHS, '*')
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -441,7 +459,6 @@ jobs:
           RULES_FILE: ${{ inputs.rules_file }}
           WRITE_DIRS: ${{ inputs.write_dirs }}
           WRITE_FILES: ${{ inputs.write_files || vars.AI_PR_WRITE_FILES }}
-          PROTECTED_PATHS: ${{ inputs.protected_paths || vars.AI_PR_PROTECTED_PATHS }}
       - id: patch
         working-directory: pr
         shell: bash

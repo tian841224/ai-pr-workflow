@@ -24,11 +24,15 @@ runs:
         function check(ok, reason) { if (!ok) throw new Error(reason) }
 
         async function ask(system, messages, tools) {
+          const maxTokens = tools ? 32000 : Number(process.env.REVIEW_MAX_TOKENS ?? 16000)
+          const timeout = tools ? 300 : Number(process.env.REVIEW_TIMEOUT_SECONDS ?? 1200)
+          check(Number.isSafeInteger(maxTokens) && maxTokens > 0, 'review_max_tokens 須為正整數')
+          check(Number.isInteger(timeout) && timeout > 0 && timeout < 1500, 'review_timeout_seconds 須為 1 至 1499 的整數')
           const res = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(tools ? 300000 : 1200000),
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout * 1000),
             headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY,
               'anthropic-version': '2026-10-21', 'anthropic-beta': 'server-side-fallback-2026-07-01' },
-            body: JSON.stringify({ model, system, messages, tools, max_tokens: tools ? 32000 : 16000,
+            body: JSON.stringify({ model, system, messages, tools, max_tokens: maxTokens,
               output_config: { effort: 'high' }, fallbacks: 'default' })
           })
           check(res.ok, 'Claude API HTTP ' + res.status)
@@ -191,10 +195,12 @@ runs:
         async function fix() {
           const dirs = paths(process.env.WRITE_DIRS, true), files = paths(process.env.WRITE_FILES)
           const blocked = paths(process.env.PROTECTED_PATHS)
+          const globs = blocked.filter(p => p.includes('*'))
           if (process.env.RULES_FILE) blocked.push(process.env.RULES_FILE.replace(/^\.\//, ''))
           check(dirs.length || files.length, '請設定 write_dirs 或 write_files')
           const allowed = p => writableName(p) && (files.includes(p) || dirs.some(d => p.startsWith(d))) &&
-            !blocked.some(b => p === b || p.startsWith(b + '/'))
+            !blocked.some(b => p === b || p.startsWith(b + '/')) &&
+            !globs.some(pattern => posix.matchesGlob(p, pattern) || posix.matchesGlob(p, pattern + '/**'))
           const { required, optional } = JSON.parse(read(tmp + '/targets.json'))
           check(required.length, '沒有必修項目')
           const excluded = optionalExclusions(process.env.OPTIONAL_FIX_EXCLUDE)
