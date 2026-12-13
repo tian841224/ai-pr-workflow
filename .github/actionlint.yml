@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/pr.yml:
+    # v1.7.12 尚未收錄 GitHub.com 的共用 workflow 身分欄位。
+    ignore:
+      - '^property "workflow_(repository|sha)" is not defined in object type \{check_run_id:'

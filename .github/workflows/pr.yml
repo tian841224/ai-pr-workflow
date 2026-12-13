@@ -1,0 +1,534 @@
+name: AI PR Workflow
+
+on:
+  workflow_call:
+    inputs:
+      automation_branch:
+        type: string
+        description: 自動處理的目標分支，留空使用預設分支
+      automation_author:
+        type: string
+        description: 可自動處理的 PR 作者，留空使用儲存庫擁有者
+      model:
+        type: string
+      autofix:
+        type: boolean
+        default: false
+      write_dirs:
+        type: string
+        description: 允許修正的相對目錄，以逗號分隔
+      verify:
+        type: string
+        description: 在隔離工作中驗證修正的 Bash 指令
+      track_issues:
+        type: boolean
+        default: false
+      auto_merge:
+        type: boolean
+        default: false
+        description: 啟用時必須一併開啟 track_issues
+      delete_branch:
+        type: boolean
+        default: false
+      protected_branches:
+        type: string
+        default: main,master,develop,demo
+      rules_file:
+        type: string
+        description: 目標分支上的規範檔，留空自動讀取 AGENTS.md
+      exclude:
+        type: string
+        description: 產生審查差異時排除的 Git glob，每行一個
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+      AUTOFIX_APP_ID:
+        required: false
+      AUTOFIX_APP_PRIVATE_KEY:
+        required: false
+      WORKFLOW_READ_TOKEN:
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: ai-pr-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  HEAD_REF: ${{ github.event.pull_request.head.ref }}
+  BASE: ${{ github.event.pull_request.base.ref }}
+  AI_MODEL: ${{ inputs.model }}
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      review: ${{ steps.policy.outputs.review }}
+      automate: ${{ steps.policy.outputs.automate }}
+      cleanup: ${{ steps.policy.outputs.cleanup }}
+    steps:
+      - id: policy
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          SOURCE: ${{ github.event.pull_request.head.repo.full_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET: ${{ inputs.automation_branch || github.event.repository.default_branch }}
+          LONG_BRANCHES: ${{ inputs.protected_branches }}
+          TRUSTED_AUTHOR: ${{ inputs.automation_author || github.repository_owner }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          FIX: ${{ inputs.autofix }}
+          MERGE: ${{ inputs.auto_merge }}
+          TRACK: ${{ inputs.track_issues }}
+          CLEAN: ${{ inputs.delete_branch }}
+        shell: bash
+        run: |
+          [[ "$EVENT" == pull_request && "$SOURCE" == "$GITHUB_REPOSITORY" ]] || exit 0
+          if [[ "$ACTION" == closed ]]; then
+            [[ "$CLEAN" == true && "$MERGED" == true && -n "$HEAD_REF" ]] || exit 0
+            [[ "$HEAD_REF" != "$BASE" && "$HEAD_REF" != "$DEFAULT_BRANCH" && "$HEAD_REF" != "$TARGET" ]] || exit 0
+            [[ "$LONG_BRANCHES" != *$'\n'* ]] || { echo "保留分支請以逗號分隔"; exit 1; }
+            IFS=, read -ra keep <<< "${LONG_BRANCHES//[[:space:]]/}"
+            for branch in "${keep[@]}"; do
+              [[ "$HEAD_REF" != "$branch" ]] || exit 0
+            done
+            echo "cleanup=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$ACTION" in opened|reopened|synchronize|ready_for_review) ;; *) exit 0 ;; esac
+          [[ "$AUTHOR" != 'dependabot[bot]' ]] || exit 0
+          case "$ASSOCIATION" in OWNER|MEMBER|COLLABORATOR) ;; *) exit 0 ;; esac
+          echo "review=true" >> "$GITHUB_OUTPUT"
+          [[ "$BASE" == "$TARGET" && "$AUTHOR" == "$TRUSTED_AUTHOR" ]] || exit 0
+          if [[ "$MERGE" == true && "$TRACK" != true ]]; then
+            echo "啟用 auto_merge 需要 track_issues"
+            exit 1
+          fi
+          if [[ "$FIX" == true || "$TRACK" == true ]]; then
+            echo "automate=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  cleanup:
+    needs: route
+    if: needs.route.outputs.cleanup == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - id: delete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_ID: ${{ github.event.repository.node_id }}
+        shell: bash
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          read_head() {
+            # shellcheck disable=SC2016
+            current=$(gh api graphql -f repo="$REPO_ID" -f ref="refs/heads/$HEAD_REF" -f query='
+              query($repo: ID!, $ref: String!) {
+                node(id: $repo) { ... on Repository { ref(qualifiedName: $ref) { target { oid } } } }
+              }' --jq '.data.node.ref.target.oid // "missing"')
+            if [[ "$current" == missing ]]; then echo "分支已不存在"; exit 0; fi
+            [[ "$current" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            if [[ "$current" != "$HEAD_SHA" ]]; then echo "分支已有新提交，予以保留"; exit 0; fi
+          }
+          read_head
+          # GitHub 在刪除當下再次比對提交。
+          # shellcheck disable=SC2016
+          if gh api graphql -f repo="$REPO_ID" -f ref="refs/heads/$HEAD_REF" -f expected="$HEAD_SHA" -f query='
+            mutation($repo: ID!, $ref: GitRefname!, $expected: GitObjectID!) {
+              updateRefs(input: {repositoryId: $repo, refUpdates: [{
+                name: $ref, beforeOid: $expected, afterOid: "0000000000000000000000000000000000000000"
+              }]}) { clientMutationId }
+            }' --silent; then
+            echo "已刪除合併分支"
+          else
+            read_head
+            exit 1
+          fi
+
+  reset:
+    needs: route
+    if: needs.route.outputs.automate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: fresh
+        name: 確認重設的是目前提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,baseRefName,state |
+            jq -e --arg head "$HEAD_SHA" --arg base "$BASE" '.state == "OPEN" and .baseRefName == $base and .headRefOid == $head'
+      - name: 停用 auto-merge 並確認
+        if: inputs.auto_merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          confirmed=0
+          for attempt in 1 2 3; do
+            gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --disable-auto || true
+            if state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest') \
+              && { [ -z "$state" ] || [ "$state" = "null" ]; }; then
+              confirmed=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          if [ "$confirmed" != "1" ]; then
+            echo "無法確認 auto-merge 已停用"
+            exit 1
+          fi
+
+      - name: 人工推送時移除 needs-human
+        if: inputs.autofix && github.event.sender.type == 'User' && github.event.action == 'synchronize'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label needs-human || true
+
+  review:
+    needs: [route, reset]
+    if: >-
+      !cancelled() && needs.route.outputs.review == 'true' &&
+      (needs.reset.result == 'success' || needs.reset.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      verdict: ${{ steps.verdict.outputs.verdict }}
+      repeat: ${{ steps.verdict.outputs.repeat }}
+      report: ${{ steps.publish.outputs.report }}
+      snapshot: ${{ steps.verdict.outputs.snapshot }}
+    steps:
+      - &tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.WORKFLOW_READ_TOKEN || github.token }}
+          path: tools
+          persist-credentials: false
+      - &go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/go.mod
+          cache: false
+      - &project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: pr
+          persist-credentials: false
+      - name: 取得差異和目標分支的規範
+        working-directory: pr
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXCLUDE: ${{ inputs.exclude }}
+          RULES: ${{ inputs.rules_file }}
+        shell: bash
+        run: |
+          paths=(.)
+          while IFS= read -r pattern; do
+            [[ -z "$pattern" ]] || paths+=(":(exclude,glob)$pattern")
+          done <<< "$EXCLUDE"
+          git diff --no-ext-diff --no-textconv "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" > "$RUNNER_TEMP/pr.diff"
+          : > "$RUNNER_TEMP/rules"
+          if [[ -n "$RULES" ]] || git cat-file -e "$BASE_SHA:AGENTS.md" 2>/dev/null; then
+            git show "$BASE_SHA:${RULES:-AGENTS.md}" > "$RUNNER_TEMP/rules"
+          fi
+      - name: 讀取上一版報告
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+            jq -rs '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .body // ""' > "$RUNNER_TEMP/previous.md"
+      - name: Claude 審查
+        working-directory: tools
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REVIEW_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: go run ./scripts/claudereview "$RUNNER_TEMP/pr.diff" "$RUNNER_TEMP/rules" "$RUNNER_TEMP/previous.md" > "$RUNNER_TEMP/review.md"
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          report=$(jq -Rs '{body:.}' "$RUNNER_TEMP/review.md" |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --input - --jq .id)
+          [[ "$report" =~ ^[0-9]+$ ]] || exit 1
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+      - id: verdict
+        if: needs.route.outputs.automate == 'true'
+        working-directory: tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ steps.publish.outputs.report }}
+        shell: bash
+        run: |
+          if ! grep -q '^<!-- claude-pr-review v=' "$RUNNER_TEMP/review.md"; then
+            echo "本次未產生完整報告，暫停自動化" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" > "$RUNNER_TEMP/comments.json"
+          jq -es --argjson id "$REPORT" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .id == $id' "$RUNNER_TEMP/comments.json" > /dev/null
+          current=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,state,labels --jq 'select(.state == "OPEN" and all(.labels[]; .name != "needs-human")) | .headRefOid')
+          [[ "$current" == "$HEAD_SHA" ]] || exit 0
+          snapshot=$(jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' "$RUNNER_TEMP/comments.json" | sha256sum | cut -d ' ' -f1)
+          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
+          go run ./scripts/reviewverdict "$RUNNER_TEMP/comments.json" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.verdict.outputs.verdict == 'unknown'
+        env:
+          REASON: ${{ steps.verdict.outputs.reason }}
+        run: echo "報告無法判讀（$REASON），已暫停。請重新審查最新提交。" >> "$GITHUB_STEP_SUMMARY"
+
+  issues:
+    needs: review
+    if: inputs.track_issues && needs.review.outputs.verdict == 'pass' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      approved: ${{ steps.track.outputs.approved }}
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: write
+    steps:
+      - *tools
+      - *go
+      - id: track
+        name: 等待必要檢查，逐項建立 Issue
+        working-directory: tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ needs.review.outputs.report }}
+          SNAPSHOT: ${{ needs.review.outputs.snapshot }}
+        shell: bash
+        run: |
+          check_pr() {
+            local current
+            current=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,baseRefName,state,isDraft,labels |
+              jq -er --arg base "$BASE" 'select(.state == "OPEN" and .baseRefName == $base and (.isDraft | not) and all(.labels[]; .name != "needs-human")) | .headRefOid')
+            [[ "$current" == "$HEAD_SHA" ]] || { echo "PR 狀態已改變"; exit 1; }
+          }
+          gh pr checks "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --required --watch --fail-fast --interval 15
+          check_pr
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" > "$RUNNER_TEMP/comments.json"
+          jq -es --argjson id "$REPORT" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | .id == $id' "$RUNNER_TEMP/comments.json" > /dev/null
+          approved=$(jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' "$RUNNER_TEMP/comments.json" | sha256sum | cut -d ' ' -f1)
+          [[ "$approved" == "$SNAPSHOT" ]] || { echo "報告已變更，停止開單"; exit 1; }
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues?creator=github-actions%5Bbot%5D&state=all&per_page=100" |
+            go run ./scripts/reviewverdict -issues "$RUNNER_TEMP/comments.json" "$HEAD_SHA" "$PR_NUMBER" > "$RUNNER_TEMP/requests.jsonl"
+          while IFS= read -r request; do
+            check_pr
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - --jq .html_url <<< "$request"
+          done < "$RUNNER_TEMP/requests.jsonl"
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: issues
+    if: inputs.auto_merge && needs.issues.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AUTOFIX_APP_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - id: enable
+        name: 啟用自動合併
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APPROVED: ${{ needs.issues.outputs.approved }}
+        shell: bash
+        run: |
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,baseRefName,state,isDraft,labels |
+            jq -e --arg head "$HEAD_SHA" --arg base "$BASE" '.state == "OPEN" and .baseRefName == $base and .headRefOid == $head and (.isDraft | not) and all(.labels[]; .name != "needs-human")'
+          # 同一個提交可能重審或修改留言，僅接受開單時核對過的報告。
+          latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+            jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' | sha256sum | cut -d ' ' -f1)
+          [[ "$APPROVED" =~ ^[0-9a-f]{64}$ && "$latest" == "$APPROVED" ]] || { echo "審查報告已變更，停止合併"; exit 1; }
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$HEAD_SHA"
+
+  fix:
+    needs: review
+    if: inputs.autofix && needs.review.outputs.verdict == 'needs_changes' && needs.review.outputs.repeat == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      digest: ${{ steps.patch.outputs.digest }}
+    steps:
+      - *tools
+      - *go
+      - *project
+      - &guard
+        id: guard
+        name: 核對最新審查報告
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.review.outputs.snapshot }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+            jq -ces '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- claude-pr-review v=")))] | last | [.id, .body]' > "$RUNNER_TEMP/latest.json"
+          latest=$(sha256sum "$RUNNER_TEMP/latest.json" | cut -d ' ' -f1)
+          [[ "$latest" == "$SNAPSHOT" ]] || { echo "審查報告已變更，停止處理"; exit 1; }
+          jq -er '.[1]' "$RUNNER_TEMP/latest.json" > "$RUNNER_TEMP/report.md"
+          grep -Eq "^<!-- claude-pr-review v=[0-9]+ commit=$HEAD_SHA -->$" "$RUNNER_TEMP/report.md"
+      - name: 確認修正後的驗證指令
+        env:
+          VERIFY: ${{ inputs.verify }}
+        run: '[[ -n "${VERIFY//[[:space:]]/}" ]] || { echo "缺少 verify"; exit 1; }'
+      - name: Claude 修正
+        working-directory: tools
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_WRITE_DIRS: ${{ inputs.write_dirs }}
+        run: go run ./scripts/claudefix "$GITHUB_WORKSPACE/pr" "$RUNNER_TEMP/report.md" "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/commit-message.txt"
+      - id: patch
+        working-directory: pr
+        shell: bash
+        run: |
+          while IFS= read -r file; do
+            if [[ -n "$file" ]]; then git --literal-pathspecs add -- "$file"; fi
+          done < "$RUNNER_TEMP/changed.txt"
+          git diff --cached --binary --no-ext-diff --no-textconv > "$RUNNER_TEMP/autofix.patch"
+          [[ -s "$RUNNER_TEMP/autofix.patch" && -s "$RUNNER_TEMP/commit-message.txt" ]] || exit 1
+          cd "$RUNNER_TEMP"
+          digest=$(sha256sum -b autofix.patch commit-message.txt | sha256sum | cut -d ' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/autofix.patch
+            ${{ runner.temp }}/commit-message.txt
+          retention-days: 1
+
+  verify:
+    needs: fix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - *project
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - &apply
+        id: apply
+        name: 核對修正內容並套用
+        working-directory: pr
+        env:
+          EXPECTED: ${{ needs.fix.outputs.digest }}
+        shell: bash
+        run: |
+          actual=$(cd "$RUNNER_TEMP" && sha256sum -b autofix.patch commit-message.txt | sha256sum | cut -d ' ' -f1)
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$actual" == "$EXPECTED" ]] || exit 1
+          git apply --index "$RUNNER_TEMP/autofix.patch"
+      - id: check
+        working-directory: pr
+        env:
+          VERIFY: ${{ inputs.verify }}
+        shell: bash
+        run: |
+          [[ -n "${VERIFY//[[:space:]]/}" ]] || exit 1
+          bash --noprofile --norc -eo pipefail -c "$VERIFY"
+
+  push:
+    needs: [review, fix, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - *project
+      - *download
+      - *apply
+      - *guard
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.AUTOFIX_APP_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: 推送已驗證的修正
+        working-directory: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        shell: bash
+        run: |
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,headRefName,baseRefName,state,labels |
+            jq -e --arg head "$HEAD_SHA" --arg branch "$HEAD_REF" --arg base "$BASE" '.state == "OPEN" and .baseRefName == $base and .headRefName == $branch and .headRefOid == $head and all(.labels[]; .name != "needs-human")'
+          [[ -n "$SLUG" ]] || exit 1
+          uid=$(gh api "users/$SLUG%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${uid}+${SLUG}[bot]@users.noreply.github.com"
+          git commit -q -F "$RUNNER_TEMP/commit-message.txt"
+          auth=$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --force-with-lease="refs/heads/$HEAD_REF:$HEAD_SHA" origin "HEAD:refs/heads/$HEAD_REF"
+
+  notify:
+    needs: [review, fix, verify, push]
+    if: >-
+      !cancelled() && inputs.autofix && needs.review.outputs.verdict == 'needs_changes' &&
+      (needs.review.outputs.repeat == 'true' || needs.fix.result == 'failure' ||
+       needs.verify.result == 'failure' || needs.push.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - *guard
+      - id: notice
+        name: 標記需要人工處理的 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPEATED: ${{ needs.review.outputs.repeat }}
+          FIX: ${{ needs.fix.result }}
+          VERIFY: ${{ needs.verify.result }}
+          PUSH: ${{ needs.push.result }}
+        shell: bash
+        run: |
+          current=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,headRefOid,baseRefName |
+            jq -r --arg base "$BASE" 'select(.state == "OPEN" and .baseRefName == $base) | .headRefOid')
+          [[ "$current" == "$HEAD_SHA" ]] || exit 0
+          message="修正 $FIX、驗證 $VERIFY、推送 $PUSH"
+          if [[ "$REPEATED" == true ]]; then message="同一問題連續四個提交未解決"; fi
+          gh label create needs-human --repo "$GITHUB_REPOSITORY" --color B60205 --description "需要人工處理" || true
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label needs-human
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "@$AUTHOR 自動化已停止（$message）。請人工處理並推送新提交。"
