@@ -10,6 +10,37 @@
 
 工作流程在 GitHub.com 的 Ubuntu runner 執行。使用端不必增加套件或建置檔。自動修正後需要哪些工具、服務及檢查，交由使用端的驗證指令決定。
 
+## PR 自動化流程圖
+
+預設流程在 Claude 留言後結束。下圖以符合[授權條件](#權限與使用條件)的非草稿 PR 為例，示範開啟[所有自動化功能](#用儲存庫變數啟用功能)後的處理方式。
+
+```mermaid
+flowchart TD
+    PR["建立、重開、更新 PR 或轉為待審查"] --> Review["Claude 審查差異、追蹤舊問題並留言"]
+    Review --> Verdict{"審查結果"}
+    Verdict -->|needs_changes| Retry{"同一問題連續四筆提交都未解決？"}
+    Retry -->|否| Fix["產生修正並執行專案驗證"]
+    Fix -->|驗證通過| Push["推送修正"]
+    Push -->|新提交| Review
+    Retry -->|是| Human["標記 needs-human，通知作者處理"]
+    Fix -->|修正或驗證失敗| Human
+    Push -->|推送失敗| Human
+
+    Verdict -->|unknown| Stop["停止本輪自動化"]
+    Verdict -->|pass| Checks["等待必要檢查"]
+    Checks -->|失敗| Stop
+    Checks -->|通過| Issues["為未追蹤的 Low 和 Suggestion 逐項開單"]
+    Issues -->|開單失敗| Stop
+    Issues -->|已完成或無須開單| Merge["核對提交與報告，啟用自動合併"]
+    Merge -. PR 合併後 .-> Cleanup{"來源分支可刪除？"}
+    Cleanup -->|是| Delete["刪除來源分支"]
+    Cleanup -->|否| Keep["保留來源分支"]
+```
+
+判定是否轉交人工時，工作流程會比對問題編號、檔案和等級。同一筆提交重跑多次，只採用最後一份報告。若 PR 被標記為 `needs-human`，請參閱[如何恢復自動化](docs/flows/pr.md#failure-modes)。
+
+**分支清理獨立觸發**，手動合併也適用。只有同一儲存庫的來源分支不在保留清單內，且仍指向合併時的來源提交，才會刪除。直接關閉未合併的 PR 會保留分支。
+
 ## PR 審查分級
 
 **只要還有一項未解決的 Critical、High 或 Medium，審查就不通過。** Low 和 Suggestion 不影響審查是否通過。預設只審查及留言，以下自動化動作需另行啟用。

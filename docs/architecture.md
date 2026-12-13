@@ -4,6 +4,8 @@ description: PR 自動化的入口、程式分層與維護位置
 ---
 # AI PR Workflow
 
+從[流程圖](../README.md#pr-自動化流程圖)查看 PR 的處理路徑。要對照 GitHub Actions 的執行紀錄，請參閱[各階段的工作名稱與執行條件](flows/pr.md#steps)。
+
 ## Layers
 
 - 呼叫端選擇 PR 事件、分支、權限、驗證指令和機密。
@@ -12,8 +14,8 @@ description: PR 自動化的入口、程式分層與維護位置
 
 ## Layout
 
-- `examples/ai-pr.yml` 是使用端唯一要複製的檔案。
-- `.github/workflows/pr.yml` 是共用入口。它分開處理審查、修正、驗證、推送、開單、合併與分支清理，以工作權限和內容摘要限制各步驟的操作。
+- [使用端範本](../examples/ai-pr.yml)是唯一要複製的檔案。它接收 PR 事件，將儲存庫變數與指定的機密傳給共用工作流程。
+- [共用工作流程](../.github/workflows/pr.yml)分開處理審查、修正、驗證、推送、開單、合併與分支清理，以工作權限和內容摘要限制各步驟的操作。
 - `actions/claude/action.yml` 組合提示詞，呼叫模型，限制檔案操作與提交訊息。
 - `actions/report/action.yml` 核對版本、提交、五級數量和發現狀態，計算重複問題並產生修正清單或 Issue 內容。它在 runner 暫存目錄下載固定版本的 YAML 解析器，核對 SHA-512 後使用。
 - `prompts/` 存放審查、分級和修正的 Markdown。
