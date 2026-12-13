@@ -23,6 +23,9 @@ on:
       protected_paths:
         type: string
         description: 禁止修正的檔案或目錄，優先於允許清單，以逗號分隔
+      optional_fix_exclude:
+        type: string
+        description: 只排除 Low 和 Suggestion 的順帶修正，每行一個相對路徑 glob
       verify:
         type: string
         description: 在隔離工作中驗證修正的 Bash 指令
@@ -405,6 +408,8 @@ jobs:
     if: inputs.autofix && needs.review.outputs.verdict == 'needs_changes' && needs.review.outputs.repeat == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      OPTIONAL_FIX_EXCLUDE: ${{ inputs.optional_fix_exclude || vars.AI_PR_OPTIONAL_FIX_EXCLUDE }}
     permissions:
       contents: read
       pull-requests: read
@@ -421,6 +426,12 @@ jobs:
         env:
           VERIFY: ${{ inputs.verify }}
         run: '[[ -n "${VERIFY//[[:space:]]/}" ]] || { echo "缺少 verify"; exit 1; }'
+      - name: 設定選修路徑比對所需的 Node.js
+        if: env.OPTIONAL_FIX_EXCLUDE != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
       - name: Claude 修正
         uses: ./tools/actions/claude
         with:

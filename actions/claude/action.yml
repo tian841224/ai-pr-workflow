@@ -13,7 +13,7 @@ runs:
       run: |
         node --input-type=module <<'JS'
         import fs from 'node:fs'
-        import { dirname } from 'node:path'
+        import { dirname, posix } from 'node:path'
         const { RUNNER_TEMP: tmp, GITHUB_WORKSPACE: ws, HEAD_SHA: head, AI_MODEL, MODE } = process.env
         const read = path => fs.readFileSync(path, 'utf8')
         const prompt = name => read(ws + '/tools/prompts/' + name + '.md')
@@ -79,6 +79,13 @@ runs:
             const p = item.trim().replace(/\/$/, '')
             check(writableName(p), '請設定明確且可寫入的相對路徑')
             return dirs ? p + '/' : p
+          })
+        }
+        function optionalExclusions(value = '') {
+          return value.split('\n').map(line => line.trim()).filter(Boolean).map(line => {
+            const pattern = line.replace(/^\.\//, '').replace(/\/$/, '/**')
+            check(safe(pattern) && !pattern.startsWith('!'), 'optional_fix_exclude 每行須為儲存庫相對路徑，不支援反向規則')
+            return pattern
           })
         }
         function info(path) {
@@ -190,7 +197,11 @@ runs:
             !blocked.some(b => p === b || p.startsWith(b + '/'))
           const { required, optional } = JSON.parse(read(tmp + '/targets.json'))
           check(required.length, '沒有必修項目')
-          const ids = required.concat(optional.filter(f => allowed(f.file)).slice(0, 5)).map(f => f.id)
+          const excluded = optionalExclusions(process.env.OPTIONAL_FIX_EXCLUDE)
+          const extras = optional.filter(f =>
+            allowed(f.file) && !excluded.some(pattern => posix.matchesGlob(f.file, pattern))
+          ).slice(0, 5)
+          const ids = required.concat(extras).map(f => f.id)
           const report = read(tmp + '/report.md')
           check(Buffer.byteLength(report) <= 200000, '報告過大')
           const messages = [user('<report>\n' + escape(report) + '\n</report>\n要修的編號：' + ids.join('、') +

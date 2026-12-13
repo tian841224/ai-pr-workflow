@@ -75,6 +75,7 @@ flowchart TD
 | `AI_PR_WRITE_DIRS` | 可寫的相對目錄，例如 `src,tests`。可和個別檔名擇一或合併使用 |
 | `AI_PR_WRITE_FILES` | 明確允許的個別檔案，例如根目錄的 `app.py`。不開放整個根目錄 |
 | `AI_PR_PROTECTED_PATHS` | 排除檔案或目錄，例如 `src/generated,src/vendor`。優先於可寫清單 |
+| `AI_PR_OPTIONAL_FIX_EXCLUDE` | 預設留空，照常順帶修正 Low 和 Suggestion。只有要略過特定路徑時才填寫，[每行一個樣式](#順帶修正的例外清單) |
 | `AI_PR_VERIFY` | 在套用修正後執行的 Bash 指令，可分行安裝相依套件、建置和驗證。必須能在乾淨的 Ubuntu runner 執行，失敗時結束碼須為非零 |
 | `AI_PR_PROTECTED_BRANCHES` | 預設 `main,master,develop,demo`。指定時取代預設清單。預設分支、目標分支與自動化分支一律保留 |
 
@@ -99,8 +100,31 @@ flowchart TD
 | `model` | 預設 `claude-sonnet-5-5`，可指定帳號可用且支援目前請求格式的模型 |
 | `rules_file` | 預設讀取目標提交的 `AGENTS.md`，缺檔仍審查。自行指定時檔案必須存在 |
 | `exclude` | 每行一個 Git glob，只排除審查差異。限制修正範圍請使用可寫清單與保護清單 |
+| `optional_fix_exclude` | 只從順帶修正清單排除符合路徑的 Low 和 Suggestion。未填時使用 `AI_PR_OPTIONAL_FIX_EXCLUDE` |
 
 共用版本與工具取自同一提交。若共用儲存庫是私有的，須允許使用端呼叫，並在呼叫端的 `secrets` 加上 `WORKFLOW_READ_TOKEN: ${{ secrets.WORKFLOW_READ_TOKEN }}`，提供只可讀取共用儲存庫內容的憑證。公開的共用儲存庫不需要這項設定。適用 GitHub.com，參見 [GitHub 共用工作流程](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)與 [job 欄位](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context)。
+
+## 順帶修正的例外清單
+
+**預設不用設定。** 啟用自動修正後，只要有未解決的 Critical、High 或 Medium，就會按報告順序選出最多五項可寫的 Low 或 Suggestion 一起處理。只剩 Low 或 Suggestion 時，不會單獨啟動修正。
+
+假設同一支 PR 有一項 Medium、一項 Low 和一項 Suggestion。若只想讓資料庫遷移檔和產生碼略過順帶修正，可在原本的 `with` 加入下列設定。
+
+```yaml
+optional_fix_exclude: |
+  db/migrations/**
+  **/generated/**
+```
+
+| 審查發現（假設路徑皆可寫） | 預設 | 套用上述設定 |
+|---|---|---|
+| `db/migrations/001.sql` 的 Medium | 列入修正 | 仍列入修正 |
+| `src/app.js` 的 Low | 順帶修正 | 仍順帶修正 |
+| `db/migrations/002.sql` 的 Suggestion | 順帶修正 | 略過，不占五項名額 |
+
+每行一個相對於儲存庫根目錄的樣式。`*` 比對單層名稱，`?` 比對單一字元，單獨一層的 `**` 可跨零到多層目錄。以 `/` 結尾會涵蓋該目錄下的所有檔案。
+
+略過的項目仍會出現在審查報告。若重審通過時仍未解決，啟用追蹤後會照常開 Issue。若要禁止所有等級修改某個檔案或目錄，請用 `protected_paths`。
 
 ## 變更與停用
 
