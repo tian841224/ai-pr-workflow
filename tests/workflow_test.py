@@ -231,6 +231,75 @@ findings:
         reports.write_text(json.dumps(comments))
         run(merge, env, ROOT, False)
 
+    def model_request(self, configured, status=200, models=(), mode="review"):
+        action = yaml.safe_load((ROOT / "actions/claude/action.yml").read_text(encoding="utf-8"))
+        (self.root / "action.sh").write_text(
+            action["runs"]["steps"][0]["run"], encoding="utf-8", newline="\n")
+        fake = self.root / "fetch.mjs"
+        fake.write_text("""
+        import fs from 'node:fs'
+        const { RUNNER_TEMP, MODELS_STATUS, MODELS } = process.env
+        globalThis.fetch = async (url, { headers, body }) => {
+          if (new URL(url).pathname === '/v1/models') {
+            fs.writeFileSync(RUNNER_TEMP + '/lookup.json', JSON.stringify({ url, headers }))
+            if (MODELS_STATUS === '0') throw new TypeError('fetch failed')
+            return new Response(MODELS, { status: Number(MODELS_STATUS) })
+          }
+          fs.writeFileSync(RUNNER_TEMP + '/request.json',
+            JSON.stringify({ url, version: headers['anthropic-version'], body: JSON.parse(body) }))
+          return new Response(JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] }))
+        }
+        """)
+        shutil.copytree(ROOT / "prompts", self.root / "tools/prompts", dirs_exist_ok=True)
+        (self.root / "pr").mkdir(exist_ok=True)
+        targets = json.dumps({"required": [{"id": "F1", "file": "src/app.py"}], "optional": []})
+        for name, content in {"pr.diff": "+change", "history.json": "[]", "rules": "",
+                              "targets.json": targets, "report.md": "F1"}.items():
+            (self.root / name).write_text(content)
+        # 假回應不含修改，修正模式會在送出請求後失敗。
+        output = run("source ./action.sh", dict(
+            MODE=mode, WRITE_DIRS="src", HEAD_SHA="a"*40, ANTHROPIC_API_KEY="test", AI_MODEL=configured,
+            RUNNER_TEMP=self.root.as_posix(), GITHUB_WORKSPACE=self.root.as_posix(),
+            NODE_OPTIONS=f"--import={fake.as_uri()}", MODELS_STATUS=str(status),
+            MODELS=models if isinstance(models, str) else json.dumps({"data": models})),
+            self.root, success=mode == "review")
+        return json.loads((self.root / "request.json").read_text(encoding="utf-8")), output
+
+    MODELS = [
+        {"id": "claude-opus-6", "line": "opus", "lifecycle": "active"},
+        {"id": "claude-sonnet-6-1", "line": "sonnet", "lifecycle": "deprecated"},
+        {"id": "claude-sonnet-6", "line": "sonnet", "lifecycle": "active"},
+        {"id": "claude-sonnet-5-6", "line": "sonnet", "lifecycle": "active"},
+    ]
+
+    def test_default_model_is_latest_active_sonnet(self):
+        request, output = self.model_request("", models=self.MODELS)
+        body = request["body"]
+        self.assertEqual(request["url"], "https://api.anthropic.com/v1/messages")
+        self.assertEqual(request["version"], "2026-10-21")
+        self.assertEqual((body["model"], body["max_tokens"], body["output_config"], body["fallbacks"]),
+                         ("claude-sonnet-6", 16000, {"effort": "high"}, "default"))
+        self.assertNotIn("::warning::", output)
+        self.assertEqual(json.loads((self.root / "lookup.json").read_text(encoding="utf-8")), {
+            "url": "https://api.anthropic.com/v1/models?limit=1000",
+            "headers": {"x-api-key": "test", "anthropic-version": "2026-10-21"}})
+
+    def test_fix_uses_latest_active_sonnet(self):
+        request, _ = self.model_request("", models=self.MODELS, mode="fix")
+        self.assertEqual(request["body"]["model"], "claude-sonnet-6")
+
+    def test_default_model_when_lookup_fails(self):
+        for status, models in [(500, "{}"), (0, ""), (200, "not json"), (200, "{}"), (200, self.MODELS[:2])]:
+            with self.subTest(status=status, models=models):
+                request, output = self.model_request("", status, models)
+                self.assertEqual(request["body"]["model"], "claude-sonnet-5-6")
+                self.assertIn("::warning::", output)
+
+    def test_configured_model_is_kept(self):
+        request, _ = self.model_request(" claude-sonnet-5-5 ", models=self.MODELS)
+        self.assertEqual(request["body"]["model"], "claude-sonnet-5-5")
+        self.assertFalse((self.root / "lookup.json").exists())
+
     def test_project_verification(self):
         for cmd, ok in [("printf 'ok' > verified", True), ("false\necho ignored", False), (" ", False)]:
             run(step("verify", "check"), {"VERIFY": cmd}, self.root, ok)

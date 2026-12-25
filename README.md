@@ -87,7 +87,7 @@ flowchart TD
 - **修正與合併**　在使用端安裝 GitHub App。修正需要 Contents 寫入，合併另需 Pull requests 寫入。將 App ID 和 PEM 私鑰分別存成 Actions Secrets 的 `AUTOFIX_APP_ID`、`AUTOFIX_APP_PRIVATE_KEY`。App 身分推送可觸發下一輪 CI。使用端需要允許 App 推送短期分支。
 - **開單與合併**　啟用 Issues，在目標分支設定必要檢查。不要把等待必要檢查的工作或依賴它的工作也設為必要檢查。自動合併另須啟用 Allow auto-merge 和 merge commits。流程會在審查前停用先前的自動合併。
 - **分支清理**　事件需包含 `closed`。啟用前先列出所有應保留的長期分支，並檢查 GitHub 自己的自動刪除分支設定。這項功能與 PR 作者、是否透過本工具合併無關。
-- **費用與資料**　差異、規範、前一份報告和修正工具讀到的專案內容可能送交 Anthropic。請先確認資料可提供給該服務，設定用量上限。寫入清單不限制讀取。不同問題可持續觸發新一輪修正。
+- **費用與資料**　差異、規範、前一份報告和修正工具讀到的專案內容可能送交 Anthropic。請先確認資料可提供給該服務，設定用量上限。未固定模型時，單價會隨採用的 Sonnet 版本變動。寫入清單不限制讀取。不同問題可持續觸發新一輪修正。
 - **權限**　範例在呼叫端宣告共用流程各工作所需的權限上限，每項工作另行縮減。只有審查時會執行分流、審查與留言。限制可修改呼叫端 workflow 的人員，保護規範檔和分支。勿將機密寫在輸入或驗證指令中。
 
 ## 直接設定 workflow 輸入
@@ -97,7 +97,7 @@ flowchart TD
 | 參數 | 用途 |
 |---|---|
 | `write_files`、`protected_paths` | 個別允許的檔案與禁止寫入的路徑。若未指定，從使用端的 `AI_PR_WRITE_FILES` 與 `AI_PR_PROTECTED_PATHS` 讀取。以逗號分隔相對路徑。`write_files` 只接受個別檔案，`protected_paths` 也接受含 `*` 或 `**` 的 glob，例如 `**/generated/**` |
-| `model` | 預設 `claude-sonnet-5-5`，可指定帳號可用且支援目前請求格式的模型 |
+| `model` | 未指定時採用目前最新的 Sonnet，查詢失敗則使用 `claude-sonnet-5-6`。填入模型 ID 可固定版本，該模型須為帳號可用且支援目前的請求格式 |
 | `review_max_tokens` | 審查輸出上限，預設 16,000。請依模型支援的上限調整，PR 留言仍限制在約 65,000 個字元 |
 | `review_timeout_seconds` | 單次審查請求的逾時秒數，預設 1,200，接受 1 到 1,499 的整數 |
 | `reset_on_review` | 預設關閉。開啟時，所有符合審查條件的 PR 都會[重設上一輪狀態](docs/flows/pr.md#steps)，不會擴大修正、開單或合併權限 |
